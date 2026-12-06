@@ -312,15 +312,28 @@ class RequestContext:
         environ: WSGIEnvironment,
         request: Request | None = None,
         session: SessionMixin | None = None,
+        *,
+        paused_blueprints: tuple[str, ...] | None = None,
     ) -> None:
         self.app = app
+        # Snapshot the paused list when the context is created. The app
+        # replaces its tuple wholesale on each set_paused_blueprints call,
+        # so holding the tuple gives this context a stable view. Copies made
+        # with copy()/copy_current_request_context pass the original tuple
+        # explicitly instead of re-reading the current app list.
+        self.paused_blueprints: tuple[str, ...] = (
+            app._paused_blueprints if paused_blueprints is None else paused_blueprints
+        )
         if request is None:
             request = app.request_class(environ)
             request.json_module = app.json
         self.request: Request = request
         self.url_adapter = None
         try:
-            self.url_adapter = app.create_url_adapter(self.request)
+            url_adapter = app.create_url_adapter(self.request)
+            self.url_adapter = app._paused_url_adapter(
+                url_adapter, self.paused_blueprints
+            )
         except HTTPException as e:
             self.request.routing_exception = e
         self.flashes: list[tuple[str, str]] | None = None
@@ -352,6 +365,7 @@ class RequestContext:
             environ=self.request.environ,
             request=self.request,
             session=self.session,
+            paused_blueprints=self.paused_blueprints,
         )
 
     def match_request(self) -> None:

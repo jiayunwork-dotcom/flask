@@ -18,6 +18,7 @@ from werkzeug.exceptions import BadRequestKeyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.exceptions import InternalServerError
 from werkzeug.routing import BuildError
+from werkzeug.routing import Map
 from werkzeug.routing import MapAdapter
 from werkzeug.routing import RequestRedirect
 from werkzeug.routing import RoutingException
@@ -41,6 +42,9 @@ from .helpers import get_debug_flag
 from .helpers import get_flashed_messages
 from .helpers import get_load_dotenv
 from .helpers import send_from_directory
+from .routing import bind_paused_adapter
+from .routing import build_paused_map
+from .routing import endpoint_is_paused
 from .sansio.app import App
 from .sansio.scaffold import _sentinel
 from .sessions import SecureCookieSessionInterface
@@ -253,6 +257,15 @@ class Flask(App):
             instance_relative_config=instance_relative_config,
             root_path=root_path,
         )
+
+        # The complete registered blueprint names currently paused. The
+        # tuple is replaced atomically by set_paused_blueprints(); request
+        # contexts snapshot the tuple they are created with.
+        self._paused_blueprints: tuple[str, ...] = ()
+
+        # Cached filtered routing maps for paused-name tuples. Each view
+        # shares the registered Rule and converter objects with url_map.
+        self._paused_maps: dict[tuple[str, ...], Map] = {}
 
         #: The Click command group for registering CLI commands for this
         #: object. The commands are available from the ``flask`` command
@@ -479,6 +492,103 @@ class Flask(App):
             )
 
         return None
+
+    @property
+    def paused_blueprints(self) -> tuple[str, ...]:
+        """The complete registered blueprint names that are currently paused.
+
+        This is the frozen tuple last passed to
+        :meth:`set_paused_blueprints` (or the empty tuple initially). The
+        list is replaced as a whole; mutating the returned tuple is not
+        possible.
+        """
+        return self._paused_blueprints
+
+    def set_paused_blueprints(self, names: tuple[str, ...]) -> None:
+        """Replace the whole list of paused blueprints.
+
+        After the routes and blueprints have been registered, pass a tuple
+        of complete registered blueprint names (the keys of
+        :attr:`blueprints`) to temporarily treat those registrations,
+        including their nested child blueprints, as if their rules were not
+        registered. Pass an empty tuple to resume all routes::
+
+            app.set_paused_blueprints(("admin", "internal.api"))
+            # ... run the isolation checks ...
+            app.set_paused_blueprints(())
+
+        Each call replaces the previous list entirely. ``names`` must be a
+        tuple; every item must be a string naming an entry in
+        :attr:`blueprints`; and no name may appear twice. Any validation
+        failure raises :exc:`ValueError` and leaves the previous paused list
+        (and all routing behavior) unchanged.
+
+        Pausing a registered name also pauses every nested blueprint
+        registered under a dotted name beginning with that name. The same
+        blueprint registered under several aliases is controlled by each
+        alias's own complete registered name. The change only affects this
+        application.
+
+        The paused list is snapshotted by each request context when it is
+        created (including copies made with
+        :func:`~flask.copy_current_request_context`); contexts created after
+        a call use the new list. Already created contexts keep using their
+        snapshot. Switching never rebuilds registered rules or their custom
+        URL converters and does not wait for requests currently executing in
+        a converter or view.
+
+        :param names: Tuple of complete registered blueprint names to pause.
+        """
+        if not isinstance(names, tuple):
+            raise ValueError(
+                "Paused blueprint names must be provided as a tuple of"
+                " complete registered names, got"
+                f" {type(names).__name__!r}."
+            )
+
+        for name in names:
+            if not isinstance(name, str):
+                raise ValueError(
+                    "Each paused blueprint name must be a string, got"
+                    f" {type(name).__name__!r}: {name!r}."
+                )
+
+            if name not in self.blueprints:
+                raise ValueError(
+                    f"{name!r} is not a complete registered blueprint name"
+                    " in app.blueprints."
+                )
+
+        if len(names) != len(set(names)):
+            raise ValueError(
+                f"Paused blueprint names must not contain duplicates: {names!r}."
+            )
+
+        # Validation completed against the current registry; replace the
+        # snapshot atomically. Existing contexts keep referencing the old
+        # tuple because tuples are never mutated.
+        self._paused_blueprints = names
+
+    def _paused_url_adapter(
+        self, adapter: MapAdapter | None, paused: tuple[str, ...]
+    ) -> MapAdapter | None:
+        """Return an adapter that only sees the rules for *paused*.
+
+        An empty snapshot (or a ``None`` adapter) is returned unchanged so
+        the normal adapter and any custom :attr:`url_map_class` behavior is
+        preserved when nothing is paused. Non-empty snapshots use a cached
+        filtered map view that shares the registered rules and converters.
+        """
+        if adapter is None or not paused:
+            return adapter
+
+        view = self._paused_maps.get(paused)
+
+        if view is None:
+            view = build_paused_map(self.url_map, paused)
+            self._paused_maps[paused] = view
+
+        return bind_paused_adapter(adapter, view)
 
     def raise_routing_exception(self, request: Request) -> t.NoReturn:
         """Intercept routing exceptions and possibly do something else.
@@ -1076,6 +1186,7 @@ class Flask(App):
 
         if req_ctx is not None:
             url_adapter = req_ctx.url_adapter
+            paused_blueprints = req_ctx.paused_blueprints
             blueprint_name = req_ctx.request.blueprint
 
             # If the endpoint starts with "." and the request matches a
@@ -1091,15 +1202,14 @@ class Flask(App):
             if _external is None:
                 _external = _scheme is not None
         else:
-            app_ctx = _cv_app.get(None)
-
-            # If called by helpers.url_for, an app context is active,
-            # use its url_adapter. Otherwise, app.url_for was called
-            # directly, build an adapter.
-            if app_ctx is not None:
-                url_adapter = app_ctx.url_adapter
-            else:
-                url_adapter = self.create_url_adapter(None)
+            # Outside a request the pause list is evaluated at call time,
+            # even if an application context with a cached adapter is
+            # already active. Build a fresh adapter for the current list
+            # rather than reusing the context's unfiltered adapter.
+            paused_blueprints = self._paused_blueprints
+            url_adapter = self._paused_url_adapter(
+                self.create_url_adapter(None), paused_blueprints
+            )
 
             if url_adapter is None:
                 raise RuntimeError(
@@ -1118,6 +1228,13 @@ class Flask(App):
         # to avoid accidental insecure URLs.
         if _scheme is not None and not _external:
             raise ValueError("When specifying '_scheme', '_external' must be True.")
+
+        # A target owned by a paused registration is treated as unregistered
+        # for this call's snapshot. Raise BuildError directly so that URL
+        # default callbacks and the app's URL build error handlers are not
+        # invoked for the paused endpoint.
+        if endpoint_is_paused(endpoint, paused_blueprints):
+            raise BuildError(endpoint, values, _method, url_adapter)
 
         self.inject_url_defaults(endpoint, values)
 

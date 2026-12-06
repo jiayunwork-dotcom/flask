@@ -1,3 +1,17 @@
+Version 3.2.0
+-------------
+
+Unreleased
+
+-   Add ``Flask.set_paused_blueprints`` to temporarily pause a tuple of
+    complete registered blueprint names (including nested child
+    blueprints and per-alias registrations) without removing rules.
+    Paused rules are ignored by URL matching, redirects, ``Allow``
+    headers, automatic ``OPTIONS`` and ``url_for``; each request context
+    snapshots the paused list, and switching does not rebuild URL rules
+    or custom converters. Pass an empty tuple to resume.
+
+
 Version 3.1.2
 -------------
 

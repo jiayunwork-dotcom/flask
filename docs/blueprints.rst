@@ -158,6 +158,56 @@ parent will trigger for the child. If a child does not have an error
 handler that can handle a given exception, the parent's will be tried.
 
 
+Pausing Blueprints
+------------------
+
+Sometimes a group of routes needs to be taken out of service temporarily,
+for example while running an isolation check, and then restored without
+restarting the application. After all blueprints and routes have been
+registered, call :meth:`Flask.set_paused_blueprints` with a tuple of the
+complete registered blueprint names (the keys of ``app.blueprints``)::
+
+    # Temporarily disable the "admin" registration and the nested
+    # "internal.api" registration.
+    app.set_paused_blueprints(("admin", "internal.api"))
+
+    # ... run the isolation checks; requests to the paused routes behave
+    # exactly as if those rules had never been registered ...
+
+    # Restore every paused blueprint by replacing the list with an empty
+    # tuple.
+    app.set_paused_blueprints(())
+
+Each call replaces the entire paused list; the initial list is empty. The
+argument must be a tuple, every item must be a registered name string, and
+names must not be duplicated. A validation failure raises ``ValueError``
+and leaves the previous list in effect.
+
+Pausing a registered name also pauses its nested child blueprints, because
+their complete registered names are dotted extensions such as
+``admin.users``. If the same blueprint is registered under several aliases
+with ``name=``, each alias is judged by its own complete registered name;
+pausing one alias does not affect the others. The change only affects the
+application instance it is called on.
+
+While a name is paused, its rules are excluded from URL matching and
+building: paths served only by paused rules return 404, ``405``/``Allow``
+headers and automatic ``OPTIONS`` responses only list remaining methods,
+and trailing-slash and default-value redirects only consider remaining
+rules. Calling :func:`url_for` for an endpoint owned by a paused blueprint
+raises :exc:`~werkzeug.routing.BuildError` directly, without running URL
+default callbacks or URL build error handlers.
+
+Each request context snapshots the paused tuple when it is created, so a
+request already in progress (including a context copied with
+:func:`~flask.copy_current_request_context`) keeps using the list it
+started with; contexts created after the call use the new list. Outside a
+request, ``app.url_for`` evaluates the list at call time even when an
+application context is reused. Switching the list does not rebuild
+registered rules or their custom URL converters, and it does not wait for
+requests that are blocked inside a converter or view.
+
+
 Blueprint Resources
 -------------------
 
