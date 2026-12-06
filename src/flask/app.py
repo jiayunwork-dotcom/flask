@@ -44,6 +44,7 @@ from .helpers import send_from_directory
 from .sansio.app import App
 from .sansio.scaffold import _sentinel
 from .sessions import SecureCookieSessionInterface
+from .sessions import SessionConflict
 from .sessions import SessionInterface
 from .signals import appcontext_tearing_down
 from .signals import got_request_exception
@@ -195,6 +196,10 @@ class Flask(App):
             "SESSION_COOKIE_PARTITIONED": False,
             "SESSION_COOKIE_SAMESITE": None,
             "SESSION_REFRESH_EACH_REQUEST": True,
+            # Absolute path to a SQLite database enabling the optimistic
+            # concurrency-guarded server-side session. None (the default)
+            # keeps the signed-cookie session interface.
+            "SESSION_GUARD_DB": None,
             "MAX_CONTENT_LENGTH": None,
             "MAX_FORM_MEMORY_SIZE": 500_000,
             "MAX_FORM_PARTS": 1_000,
@@ -838,6 +843,16 @@ class Flask(App):
         """
         exc_info = sys.exc_info()
         got_request_exception.send(self, _async_wrapper=self.ensure_sync, exception=e)
+
+        # A guarded-session optimistic concurrency conflict is an HTTP 409
+        # rather than a 500.  save_session raised before setting any cookie,
+        # and the conflict marker makes the error-path re-finalization skip
+        # the failed save.  The body is fixed by the session guard contract.
+        if isinstance(e, SessionConflict):
+            return self.finalize_request(
+                ("Session conflict", 409), from_error_handler=True
+            )
+
         propagate = self.config["PROPAGATE_EXCEPTIONS"]
 
         if propagate is None:

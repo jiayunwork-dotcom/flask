@@ -284,6 +284,20 @@ class SessionInterface:
         raise NotImplementedError()
 
 
+class SessionConflict(Exception):
+    """Raised when a guarded session write loses an optimistic
+    concurrency check.
+
+    With the default request handling this is converted to an HTTP
+    ``409 Conflict`` response with the body ``Session conflict`` and no
+    session cookie.  Inside
+    :meth:`~flask.testing.FlaskClient.session_transaction` it propagates
+    when the ``with`` block exits.
+
+    .. versionadded:: 3.1.2 (guard session support)
+    """
+
+
 session_json_serializer = TaggedJSONSerializer()
 
 
@@ -335,6 +349,14 @@ class SecureCookieSessionInterface(SessionInterface):
         )
 
     def open_session(self, app: Flask, request: Request) -> SecureCookieSession | None:
+        # When SESSION_GUARD_DB is configured, the default interface delegates
+        # to the SQLite-backed optimistic-concurrency guard.  The config value
+        # is read on every request so setting it after app creation works.
+        if app.config.get("SESSION_GUARD_DB") is not None:
+            from .session_guard import guard_session_interface
+
+            return guard_session_interface.open_session(app, request)
+
         s = self.get_signing_serializer(app)
         if s is None:
             return None
@@ -351,6 +373,12 @@ class SecureCookieSessionInterface(SessionInterface):
     def save_session(
         self, app: Flask, session: SessionMixin, response: Response
     ) -> None:
+        if app.config.get("SESSION_GUARD_DB") is not None:
+            from .session_guard import guard_session_interface
+
+            guard_session_interface.save_session(app, session, response)
+            return
+
         name = self.get_cookie_name(app)
         domain = self.get_cookie_domain(app)
         path = self.get_cookie_path(app)
@@ -397,3 +425,11 @@ class SecureCookieSessionInterface(SessionInterface):
             samesite=samesite,
         )
         response.vary.add("Cookie")
+
+
+# Re-export the guarded session implementation so it is available as
+# ``flask.sessions.GuardSessionInterface`` / ``flask.sessions.GuardSession``.
+# Imported after the classes it depends on are defined to avoid a cycle.
+from .session_guard import GuardSession as GuardSession  # noqa: E402
+from .session_guard import GuardSessionInterface as GuardSessionInterface  # noqa: E402
+from .session_guard import new_session_id as new_session_id  # noqa: E402
